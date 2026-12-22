@@ -125,7 +125,13 @@ def find_mkvmerge() -> str | None:
     return None
 
 
-def plan_outputs(jobs, payload, overwrite: bool) -> None:
+def output_candidates(requested: Path):
+    yield requested
+    for number in count(2):
+        yield requested.with_name(f"{requested.stem} ({number}){requested.suffix}")
+
+
+def plan_outputs(jobs, payload, overwrite: bool) -> set[str]:
     # Protect the entire file list, including unchecked rows and the hidden Solo side.
     reserved = set()
     source_ids = set()
@@ -144,10 +150,7 @@ def plan_outputs(jobs, payload, overwrite: bool) -> None:
 
     for job in jobs:
         requested = job["output"]
-        for number in count(1):
-            candidate = requested if number == 1 else requested.with_name(
-                f"{requested.stem} ({number}){requested.suffix}"
-            )
+        for candidate in output_candidates(requested):
             key = str(candidate).casefold()
             if key in reserved:
                 continue
@@ -157,7 +160,7 @@ def plan_outputs(jobs, payload, overwrite: bool) -> None:
                 previous = None
             else:
                 # A generated suffix must always be free, even in overwrite mode.
-                if (not overwrite or number != 1 or not stat.S_ISREG(previous.st_mode)
+                if (not overwrite or candidate != requested or not stat.S_ISREG(previous.st_mode)
                         or (previous.st_dev, previous.st_ino) in source_ids):
                     continue
 
@@ -167,39 +170,56 @@ def plan_outputs(jobs, payload, overwrite: bool) -> None:
             if candidate != requested:
                 js_log(f"Name already in use: {requested.name} -> {candidate.name}")
             break
+    return reserved
 
 
 @contextmanager
-def staged_output(destination: Path, previous: os.stat_result | None):
+def staged_output(destination: Path):
     # Use the same filesystem for atomic publication. Close the handle for Windows.
     with tempfile.NamedTemporaryFile(
         dir=destination.parent, prefix=".mux-", suffix=".tmp", delete=False
     ) as temp:
         staged = Path(temp.name)
-    moved = False
     try:
         yield staged
-        info = staged.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
-            raise RuntimeError(f"mkvmerge produced no data for {destination.name}.")
-
-        if previous is not None:
-            current = destination.lstat()
-            if (not os.path.samestat(previous, current)
-                    or previous.st_mtime_ns != current.st_mtime_ns
-                    or previous.st_size != current.st_size):
-                raise RuntimeError(f"Output changed during muxing: {destination}. Please retry.")
-            os.replace(staged, destination)
-            moved = True
-        elif os.name == "nt":
-            # Never replace a file that appeared after planning.
-            os.rename(staged, destination)
-            moved = True
-        else:
-            os.link(staged, destination)
     finally:
-        if not moved:
-            staged.unlink(missing_ok=True)
+        staged.unlink(missing_ok=True)
+
+
+def publish_output(staged: Path, destination: Path, previous: os.stat_result | None,
+                   reserved: set[str], *, warning: bool) -> Path:
+    info = staged.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+        raise RuntimeError(f"mkvmerge produced no data for {destination.name}.")
+
+    if previous is not None and not warning:
+        current = destination.lstat()
+        if (not os.path.samestat(previous, current)
+                or previous.st_mtime_ns != current.st_mtime_ns
+                or previous.st_size != current.st_size):
+            raise RuntimeError(f"Output changed during muxing: {destination}. Please retry.")
+        os.replace(staged, destination)
+        return destination
+
+    # A warning may use a free name, but never replace an existing file.
+    for candidate in output_candidates(destination):
+        key = str(candidate).casefold()
+        if candidate == destination:
+            if previous is not None:
+                continue
+        elif key in reserved or os.path.lexists(candidate):
+            continue
+        try:
+            if os.name == "nt":
+                os.rename(staged, candidate)
+            else:
+                os.link(staged, candidate)
+        except FileExistsError:
+            if not warning:
+                raise
+            continue  # Another writer claimed this name. Try the next number.
+        reserved.add(key)
+        return candidate
 
 
 def sanitize_filename(name: str) -> str:
@@ -606,7 +626,7 @@ class Api:
         if not jobs:
             raise RuntimeError("No jobs to process.")
 
-        plan_outputs(jobs, payload, overwrite)
+        reserved = plan_outputs(jobs, payload, overwrite)
         js_status(f"Started. Number of jobs: {len(jobs)}", "info")
         results = []
         warnings = []
@@ -621,7 +641,7 @@ class Api:
                 f"{index}/{len(jobs)} — {out_path.name}",
             )
 
-            with staged_output(out_path, job["previous"]) as staged:
+            with staged_output(out_path) as staged:
                 command = [mkvmerge, "-o", str(staged)]
                 for input_spec in inputs:
                     command.extend(
@@ -665,9 +685,13 @@ class Api:
                         f"{out_path.name}.\n\n{details}"
                     )
 
+                out_path = publish_output(
+                    staged, out_path, job["previous"], reserved, warning=return_code == 1
+                )
+
             if return_code == 1:
                 warnings.append(str(out_path))
-                js_log(f"Completed with warnings: {out_path.name}")
+                js_log(f"Completed with warnings. Saved as: {out_path}")
             results.append(str(out_path))
             js_progress(
                 index,
@@ -1163,7 +1187,7 @@ HTML = r"""
                     <option value="b">Folder B</option>
                 </select>
             </label>
-            <label title="Replace existing outputs only after muxing succeeds. Inputs and duplicate names get a new numbered output.">
+            <label title="Overwrite only after muxing finishes without warnings. Warnings keep the old file and save a numbered copy.">
                 <input id="overwrite" type="checkbox">
                 Overwrite existing outputs
             </label>
