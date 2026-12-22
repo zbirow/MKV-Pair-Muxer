@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections import deque
 from contextlib import contextmanager
 from itertools import count
 from pathlib import Path
@@ -141,11 +142,17 @@ def plan_outputs(jobs, payload, overwrite: bool) -> set[str]:
                 continue
             source = Path(item["path"])
             reserved.add(str(source.absolute()).casefold())
-            reserved.add(str(source.resolve()).casefold())
             try:
+                reserved.add(str(source.resolve()).casefold())
                 info = source.stat()
             except FileNotFoundError:
-                continue  # An inactive input may have disappeared.
+                continue  # Missing selected inputs are reported by their own jobs.
+            except (OSError, RuntimeError) as exc:
+                # The file might alias an existing output that we cannot identify.
+                if overwrite:
+                    js_log(f"Cannot verify {source}. Using new names for this batch. {exc}")
+                    overwrite = False
+                continue
             source_ids.add((info.st_dev, info.st_ino))
 
     for job in jobs:
@@ -158,6 +165,10 @@ def plan_outputs(jobs, payload, overwrite: bool) -> set[str]:
                 previous = candidate.lstat()
             except FileNotFoundError:
                 previous = None
+            except OSError as exc:
+                job["planning_error"] = str(exc)
+                reserved.add(key)
+                break
             else:
                 # A generated suffix must always be free, even in overwrite mode.
                 if (not overwrite or candidate != requested or not stat.S_ISREG(previous.st_mode)
@@ -320,20 +331,15 @@ class Api:
             raise ValueError("Unknown folder type.")
 
         files = self.scan_folder(folder) if side in ("a", "b") else []
-        tracks = []
-        track_error = None
-        if side in ("a", "b") and files:
-            try:
-                tracks = self.probe_tracks(files[0]["path"])
-            except Exception as exc:
-                track_error = str(exc)
+        probe = self._probe_sample(files) if files else {}
 
         return {
             "cancelled": False,
             "folder": folder,
             "files": files,
-            "tracks": tracks,
-            "trackError": track_error,
+            "tracks": probe.get("tracks", []),
+            "sample": probe.get("sample"),
+            "trackError": probe.get("error"),
             "outputFolder": self.output_folder,
         }
 
@@ -441,15 +447,23 @@ class Api:
         if not files:
             return {"ok": False, "error": "There are no MKV or MP4 files in this folder."}
 
-        try:
-            tracks = self.probe_tracks(files[0]["path"])
-            return {
-                "ok": True,
-                "tracks": tracks,
-                "sample": files[0]["name"],
-            }
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+        return self._probe_sample(files)
+
+    def _probe_sample(self, files):
+        first_error = None
+        for item in files:
+            try:
+                tracks = self.probe_tracks(item["path"])
+                if tracks:
+                    return {"ok": True, "tracks": tracks, "sample": item["name"]}
+                first_error = first_error or f"No tracks found in {item['name']}."
+            except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                first_error = first_error or str(exc)
+                if not self.mkvmerge_path:
+                    break
+            except OSError as exc:
+                return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": first_error or "No readable tracks found."}
 
     def _build_input_args(self, file_path: Path, tracks: list[dict[str, Any]]):
         if not tracks:
@@ -599,13 +613,9 @@ class Api:
         if items_b and not any(t.get("selected") for t in tracks_b):
             raise RuntimeError("Folder B: select at least one track (video/audio/subtitles).")
 
-        for item in items_a + items_b:
-            p = Path(str(item.get("path", "")))
-            if not p.is_file():
-                raise RuntimeError(f"File does not exist: {p}")
-
+        unpaired = []
         if mode == "pair":
-            jobs = self._build_pair_jobs(
+            jobs, unpaired = self._build_pair_jobs(
                 items_a, items_b, out_dir, overwrite, tracks_a, tracks_b
             )
         elif mode == "solo":
@@ -627,83 +637,102 @@ class Api:
             raise RuntimeError("No jobs to process.")
 
         reserved = plan_outputs(jobs, payload, overwrite)
-        js_status(f"Started. Number of jobs: {len(jobs)}", "info")
-        results = []
-        warnings = []
+        total = len(jobs)
+        js_status(f"Started. Number of jobs: {total}", "info")
+        outputs, errors, warning_details = [], [], []
 
         for index, job in enumerate(jobs, start=1):
-            out_path: Path = job["output"]
-            inputs: list[dict[str, Any]] = job["inputs"]
+            target = job["output"]
+            sources = [str(item["path"]) for item in job["inputs"]]
+            js_progress(index - 1, total, f"{index}/{total} — {target.name}")
+            js_log(f"\n--- {index}/{total}: {target} ---")
+            try:
+                output, warning = self._mux_job(mkvmerge, job, reserved, index, total)
+            except Exception as exc:
+                # A failed job must not discard completed results or stop the queue.
+                message = str(exc) or type(exc).__name__
+                errors.append({"inputs": sources, "output": str(target), "message": message})
+                js_log(f"[error] {', '.join(sources)}\n{message}")
+            else:
+                outputs.append(str(output))
+                if warning:
+                    warning_details.append({
+                        "inputs": sources, "output": str(output), "message": warning
+                    })
+                    js_log(f"Completed with warnings. Saved as: {output}")
+                else:
+                    js_log(f"Saved as: {output}")
+            js_progress(index, total, "")
 
-            js_progress(
-                index - 1,
-                len(jobs),
-                f"{index}/{len(jobs)} — {out_path.name}",
-            )
+        warnings = [item["output"] for item in warning_details]
+        summary = (
+            f"Zakończono kolejkę. Bez uwag: {len(outputs) - len(warnings)}"
+            f"  •  Ostrzeżenia: {len(warnings)}  •  Błędy: {len(errors)}"
+        )
+        if unpaired:
+            summary += f"  •  Bez pary: {len(unpaired)}"
+        return {
+            "unpaired": unpaired,
+            "ok": not errors,
+            "summary": summary,
+            "error": summary if errors else None,
+            "outputs": outputs,
+            "warnings": warnings,
+            "warningDetails": warning_details,
+            "errors": errors,
+        }
 
-            with staged_output(out_path) as staged:
-                command = [mkvmerge, "-o", str(staged)]
-                for input_spec in inputs:
-                    command.extend(
-                        self._build_input_args(
-                            Path(input_spec["path"]),
-                            input_spec["tracks"],
-                        )
-                    )
+    def _mux_job(self, mkvmerge, job, reserved, index, total):
+        target = job["output"]
+        if "planning_error" in job:
+            raise RuntimeError(job["planning_error"])
 
-                js_log(f"\n--- {index}/{len(jobs)}: {out_path} ---")
-                with subprocess.Popen(
-                    command,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                ) as process:
-                    output_lines = []
-                    assert process.stdout is not None
-                    for line in process.stdout:
-                        line = line.rstrip()
-                        output_lines.append(line)
-                        js_log(line)
+        args = []
+        for item in job["inputs"]:
+            path = item["path"]
+            if not path.is_file():
+                raise RuntimeError(f"Nie znaleziono pliku wejściowego: {path}")
+            args.extend(self._build_input_args(path, item["tracks"]))
 
-                        match = re.search(r"Progress:\s*(\d+)%", line, flags=re.IGNORECASE)
-                        if match:
-                            percent = int(match.group(1))
-                            js_progress(
-                                index - 1,
-                                len(jobs),
-                                f"{index}/{len(jobs)} — {out_path.name} — {percent}%",
-                            )
+        with staged_output(target) as staged:
+            command = [mkvmerge, "--gui-mode", "-o", str(staged), *args]
+            diagnostics = {"error": [], "warning": []}
+            tail = deque(maxlen=25)
+            with subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            ) as process:
+                assert process.stdout is not None
+                for line in process.stdout:
+                    line = line.rstrip()
+                    js_log(line)
+                    progress = re.match(r"(?:#GUI#progress|Progress:|Postęp:)\s*(\d+)%", line, re.I)
+                    if progress:
+                        js_progress(index - 1, total, f"{index}/{total} — {target.name} — {progress[1]}%")
+                        continue
+                    if line:
+                        tail.append(line)
+                    # GUI markers identify diagnostics independently of the UI language.
+                    for kind in diagnostics:
+                        prefix = f"#GUI#{kind} "
+                        if line.startswith(prefix):
+                            diagnostics[kind].append(line[len(prefix):])
+                code = process.wait()
 
-                    return_code = process.wait()
-                if return_code not in (0, 1):
-                    details = "\n".join(output_lines[-25:])
-                    raise RuntimeError(
-                        f"mkvmerge exited with code {return_code} for file "
-                        f"{out_path.name}.\n\n{details}"
-                    )
+            if code not in (0, 1):
+                details = "\n".join(diagnostics["error"] or tail)
+                raise RuntimeError(f"mkvmerge (kod {code})\n{details}".strip())
 
-                out_path = publish_output(
-                    staged, out_path, job["previous"], reserved, warning=return_code == 1
-                )
-
-            if return_code == 1:
-                warnings.append(str(out_path))
-                js_log(f"Completed with warnings. Saved as: {out_path}")
-            results.append(str(out_path))
-            js_progress(
-                index,
-                len(jobs),
-                f"Done: {out_path.name}",
-            )
-
-        message = f"Finished. Created {len(results)} file(s)."
-        if warnings:
-            message += f" Warnings in {len(warnings)} file(s). Check the log and audio synchronization."
-        js_status(message, "warning" if warnings else "success")
-        return {"ok": True, "outputs": results, "warnings": warnings}
+            output = publish_output(staged, target, job["previous"], reserved, warning=code == 1)
+        warning = ""
+        if code == 1:
+            warning = "\n".join(diagnostics["warning"] or tail) or "mkvmerge (kod 1)"
+        return output, warning
 
     def _build_pair_jobs(
         self, items_a, items_b, out_dir: Path, overwrite: bool, tracks_a, tracks_b
@@ -730,19 +759,11 @@ class Api:
                 "There are no matching numbers between the selected files in Folder A and Folder B."
             )
 
-        missing_a = sorted(set(b) - set(a), key=natural_key)
-        missing_b = sorted(set(a) - set(b), key=natural_key)
-
-        if missing_a or missing_b:
-            parts = []
-            if missing_a:
-                parts.append("only in B: " + ", ".join(missing_a))
-            if missing_b:
-                parts.append("only in A: " + ", ".join(missing_b))
-            js_status(
-                "Skipped numbers without a matching pair (" + "; ".join(parts) + ").",
-                "warning",
-            )
+        unpaired = [
+            str(mapping[number]["path"])
+            for mapping, other in ((a, b), (b, a))
+            for number in sorted(mapping.keys() - other.keys(), key=natural_key)
+        ]
 
         jobs = []
         for number in common:
@@ -763,7 +784,7 @@ class Api:
                     "output": output,
                 }
             )
-        return jobs
+        return jobs, unpaired
 
     def _build_solo_jobs(self, items_a, items_b, out_dir, tracks_a, tracks_b):
         jobs = []
@@ -1069,6 +1090,36 @@ HTML = r"""
         border: 1px solid var(--border); border-radius: 6px;
         padding: 8px; font: 12px Consolas, monospace;
     }
+    #batch-report {
+        width: min(940px, 94vw);
+        max-height: 88vh;
+        padding: 0;
+        color: var(--text);
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        user-select: text;
+    }
+    #batch-report[open] { display: flex; flex-direction: column; }
+    #batch-report::backdrop { background: rgba(0,0,0,.65); }
+    #batch-report header { padding: 20px; }
+    #batch-report h2 { margin: 0 0 8px; font-size: 19px; }
+    #report-counts { color: var(--muted); }
+    #report-list { padding: 0 20px; overflow: auto; overflow-wrap: anywhere; }
+    #report-list section { margin-bottom: 18px; }
+    #report-list h3 { margin: 0 0 6px; font-size: 15px; }
+    #report-list .errors h3 { color: var(--danger); }
+    #report-list .warnings h3, #report-list .unpaired h3 { color: var(--warn); }
+    #report-list .saved h3 { color: var(--ok); }
+    #report-list details, #report-list .file { padding: 9px 0; border-top: 1px solid var(--border); }
+    #report-list summary { cursor: pointer; font-weight: 600; }
+    #report-list .paths, #report-list .reason { margin-top: 6px; white-space: pre-wrap; line-height: 1.45; }
+    #report-list .paths { color: var(--muted); font-size: 13px; }
+    #batch-report footer {
+        display: flex; align-items: center; gap: 12px;
+        border-top: 1px solid var(--border); padding: 14px 20px;
+    }
+    #report-copy-status { margin-right: auto; }
     .status.success { color: var(--ok); }
     .status.error { color: var(--danger); }
     .status.warning { color: var(--warn); }
@@ -1112,7 +1163,7 @@ HTML = r"""
                     <button onclick="selectTrackPreset('a', 'audio')">Audio only</button>
                     <button onclick="refreshTracks('a')">Refresh</button>
                 </div>
-                <div class="track-hint">Video, audio and subtitle tracks are read separately from the first MKV / MP4. The same ID selection is applied to every file in this folder.</div>
+                <div class="track-hint">Video, audio and subtitle tracks are read separately from the first readable MKV / MP4. The same ID selection is applied to every file in this folder.</div>
                 <div class="track-list" id="tracks-a"><div class="track-empty">Select folder.</div></div>
             </div>
             <div class="track-splitter" role="separator" tabindex="0"
@@ -1150,7 +1201,7 @@ HTML = r"""
                     <button onclick="selectTrackPreset('b', 'audio')">Audio only</button>
                     <button onclick="refreshTracks('b')">Refresh</button>
                 </div>
-                <div class="track-hint">Video, audio and subtitle tracks are read separately from the first MKV / MP4. The same ID selection is applied to every file in this folder.</div>
+                <div class="track-hint">Video, audio and subtitle tracks are read separately from the first readable MKV / MP4. The same ID selection is applied to every file in this folder.</div>
                 <div class="track-list" id="tracks-b"><div class="track-empty">Select folder.</div></div>
             </div>
             <div class="track-splitter" role="separator" tabindex="0"
@@ -1211,6 +1262,7 @@ HTML = r"""
             <button onclick="chooseMkvmerge()">Select mkvmerge</button>
             <button onclick="testMkvmerge()">Test mkvmerge</button>
             <div class="mkvmerge grow" id="mkvmerge-path">searching...</div>
+            <button hidden id="report-button" onclick="openReport()">Podsumowanie</button>
             <button class="primary" id="start-button" onclick="startMux()">START</button>
         </div>
 
@@ -1736,6 +1788,19 @@ HTML = r"""
     </div>
 </dialog>
 
+<dialog id="batch-report" aria-labelledby="report-title" lang="pl">
+    <header>
+        <h2 id="report-title">Podsumowanie kolejki</h2>
+        <div id="report-counts"></div>
+    </header>
+    <div id="report-list"></div>
+    <footer>
+        <button onclick="copyReport()">Kopiuj raport</button>
+        <span class="small" id="report-copy-status" role="status"></span>
+        <button class="primary" autofocus onclick="document.getElementById('batch-report').close()">Zamknij</button>
+    </footer>
+</dialog>
+
 <script>
 const state = {
     a: [],
@@ -1945,6 +2010,8 @@ async function chooseFolder(side) {
     updatePairStatus();
     if (result.trackError) {
         setStatus(`Files loaded, but track detection failed: ${result.trackError}`, "warning");
+    } else if (result.sample && result.sample !== state[side][0]?.name) {
+        setStatus(`Tracks read from ${result.sample}. Earlier files could not be read.`, "warning");
     }
 }
 
@@ -2022,9 +2089,104 @@ function updatePairStatus() {
     }
 }
 
+let reportText = "";
+
+function openReport() {
+    const dialog = document.getElementById("batch-report");
+    document.getElementById("report-copy-status").textContent = "";
+    dialog.showModal();
+    document.getElementById("report-list").scrollTop = 0;
+}
+
+function showBatchResult(result) {
+    const {summary, errors, warningDetails, outputs, warnings, unpaired} = result;
+    const list = document.getElementById("report-list");
+    list.replaceChildren();
+    document.getElementById("report-counts").textContent = summary;
+    const report = [summary];
+
+    function add(parent, tag, text, className = "") {
+        const node = document.createElement(tag);
+        node.className = className;
+        node.textContent = text;
+        parent.appendChild(node);
+        return node;
+    }
+
+    function section(title, count, kind) {
+        const group = add(list, "section", "", kind);
+        const heading = title + " (" + count + ")";
+        add(group, "h3", heading);
+        report.push("", heading);
+        return group;
+    }
+
+    function issues(title, items, kind) {
+        if (!items.length) return;
+        const group = section(title, items.length, kind);
+        for (const item of items) {
+            const names = item.inputs.map(path => path.split(/[\\/]/).pop());
+            const details = add(group, "details", "");
+            details.open = errors.length + warningDetails.length <= 6;
+            add(details, "summary", names.join(" + "));
+            const label = kind === "errors" ? "Nie zapisano" : "Zapisano";
+            const paths = [...item.inputs, label + ": " + item.output].join("\n");
+            add(details, "div", paths, "paths");
+            add(details, "div", item.message, "reason");
+            report.push("", paths, item.message);
+        }
+    }
+
+    issues("Błędy", errors, "errors");
+    issues("Ostrzeżenia", warningDetails, "warnings");
+    const warned = new Set(warnings);
+    const clean = outputs.filter(path => !warned.has(path));
+    for (const [title, paths, kind] of [
+        ["Pominięte bez pary", unpaired, "unpaired"],
+        ["Zapisane bez uwag", clean, "saved"]
+    ]) {
+        if (!paths.length) continue;
+        const group = section(title, paths.length, kind);
+        for (const path of paths) {
+            add(group, "div", path, "file");
+            report.push(path);
+        }
+    }
+
+    reportText = report.join("\n");
+    document.getElementById("report-button").hidden = false;
+    const kind = errors.length ? "error" : warnings.length || unpaired.length ? "warning" : "success";
+    setStatus(summary, kind, false);
+    appendLog(reportText);
+    if (kind !== "success") openReport();
+}
+
+async function copyReport() {
+    const status = document.getElementById("report-copy-status");
+    try {
+        await navigator.clipboard.writeText(reportText);
+        status.textContent = "Skopiowano.";
+    } catch (_) {
+        const field = document.createElement("textarea");
+        field.readOnly = true;
+        field.value = reportText;
+        document.getElementById("batch-report").appendChild(field);
+        field.select();
+        if (document.execCommand("copy")) {
+            field.remove();
+            status.textContent = "Skopiowano.";
+        } else {
+            status.textContent = "Naciśnij Ctrl+C, aby skopiować raport.";
+            field.addEventListener("blur", () => field.remove(), {once: true});
+        }
+    }
+}
+
 async function startMux() {
     const btn = document.getElementById("start-button");
     btn.disabled = true;
+    document.getElementById("report-button").hidden = true;
+    setProgress(0, 1, "Przygotowywanie kolejki…");
 
     try {
         const payload = {
@@ -2040,15 +2202,11 @@ async function startMux() {
         };
 
         const result = await pywebview.api.start_mux(payload);
-        if (!result.ok) {
-            setStatus(result.error || "Unknown error.", "error");
-            return;
+        if (result.summary) {
+            showBatchResult(result);
+        } else {
+            setStatus(result.error || "Nie udało się rozpocząć kolejki.", "error");
         }
-
-        setStatus(
-            `${result.warnings && result.warnings.length ? "Finished with warnings. Check the log and audio synchronization." : "Ready."}\n${result.outputs.join("\n")}`,
-            result.warnings && result.warnings.length ? "warning" : "success"
-        );
     } catch (err) {
         setStatus(String(err), "error");
     } finally {
@@ -2077,10 +2235,11 @@ async function copyLog() {
     }
 }
 
-window.setStatus = function(message, kind="info") {
+window.setStatus = function(message, kind="info", log = true) {
     const el = document.getElementById("status");
     el.textContent = message;
     el.className = `status ${kind}`;
+    if (!log) return;
     if (kind !== "info") appendLog(`[${kind}] ${message}`);
     if (kind === "error" || kind === "warning") document.getElementById("log-details").open = true;
 };
