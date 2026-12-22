@@ -4,9 +4,12 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
+from itertools import count
 from pathlib import Path
 from typing import Any
 
@@ -122,20 +125,81 @@ def find_mkvmerge() -> str | None:
     return None
 
 
-def unique_output_path(path: Path) -> Path:
-    if not path.exists():
-        return path
+def plan_outputs(jobs, payload, overwrite: bool) -> None:
+    # Protect the entire file list, including unchecked rows and the hidden Solo side.
+    reserved = set()
+    source_ids = set()
+    for side in ("itemsA", "itemsB"):
+        for item in payload.get(side, []):
+            if not item.get("path"):
+                continue
+            source = Path(item["path"])
+            reserved.add(str(source.absolute()).casefold())
+            reserved.add(str(source.resolve()).casefold())
+            try:
+                info = source.stat()
+            except FileNotFoundError:
+                continue  # An inactive input may have disappeared.
+            source_ids.add((info.st_dev, info.st_ino))
 
-    stem = path.stem
-    suffix = path.suffix
-    parent = path.parent
+    for job in jobs:
+        requested = job["output"]
+        for number in count(1):
+            candidate = requested if number == 1 else requested.with_name(
+                f"{requested.stem} ({number}){requested.suffix}"
+            )
+            key = str(candidate).casefold()
+            if key in reserved:
+                continue
+            try:
+                previous = candidate.lstat()
+            except FileNotFoundError:
+                previous = None
+            else:
+                # A generated suffix must always be free, even in overwrite mode.
+                if (not overwrite or number != 1 or not stat.S_ISREG(previous.st_mode)
+                        or (previous.st_dev, previous.st_ino) in source_ids):
+                    continue
 
-    index = 2
-    while True:
-        candidate = parent / f"{stem} ({index}){suffix}"
-        if not candidate.exists():
-            return candidate
-        index += 1
+            reserved.add(key)
+            job["output"] = candidate
+            job["previous"] = previous
+            if candidate != requested:
+                js_log(f"Name already in use: {requested.name} -> {candidate.name}")
+            break
+
+
+@contextmanager
+def staged_output(destination: Path, previous: os.stat_result | None):
+    # Use the same filesystem for atomic publication. Close the handle for Windows.
+    with tempfile.NamedTemporaryFile(
+        dir=destination.parent, prefix=".mux-", suffix=".tmp", delete=False
+    ) as temp:
+        staged = Path(temp.name)
+    moved = False
+    try:
+        yield staged
+        info = staged.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+            raise RuntimeError(f"mkvmerge produced no data for {destination.name}.")
+
+        if previous is not None:
+            current = destination.lstat()
+            if (not os.path.samestat(previous, current)
+                    or previous.st_mtime_ns != current.st_mtime_ns
+                    or previous.st_size != current.st_size):
+                raise RuntimeError(f"Output changed during muxing: {destination}. Please retry.")
+            os.replace(staged, destination)
+            moved = True
+        elif os.name == "nt":
+            # Never replace a file that appeared after planning.
+            os.rename(staged, destination)
+            moved = True
+        else:
+            os.link(staged, destination)
+    finally:
+        if not moved:
+            staged.unlink(missing_ok=True)
 
 
 def sanitize_filename(name: str) -> str:
@@ -492,7 +556,7 @@ class Api:
         if not output_folder:
             raise RuntimeError("Select an output folder.")
 
-        out_dir = Path(output_folder)
+        out_dir = Path(output_folder).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
 
         mode = payload.get("mode", "pair")
@@ -542,6 +606,7 @@ class Api:
         if not jobs:
             raise RuntimeError("No jobs to process.")
 
+        plan_outputs(jobs, payload, overwrite)
         js_status(f"Started. Number of jobs: {len(jobs)}", "info")
         results = []
         warnings = []
@@ -556,55 +621,49 @@ class Api:
                 f"{index}/{len(jobs)} — {out_path.name}",
             )
 
-            if out_path.exists():
-                if overwrite:
-                    out_path.unlink()
-                else:
-                    out_path = unique_output_path(out_path)
-
-            command = [mkvmerge, "-o", str(out_path)]
-            for input_spec in inputs:
-                command.extend(
-                    self._build_input_args(
-                        Path(input_spec["path"]),
-                        input_spec["tracks"],
-                    )
-                )
-
-            js_log(f"\n--- {index}/{len(jobs)}: {out_path} ---")
-            process = subprocess.Popen(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-
-            output_lines = []
-            assert process.stdout is not None
-            for line in process.stdout:
-                line = line.rstrip()
-                output_lines.append(line)
-                js_log(line)
-
-                match = re.search(r"Progress:\s*(\d+)%", line, flags=re.IGNORECASE)
-                if match:
-                    percent = int(match.group(1))
-                    js_progress(
-                        index - 1,
-                        len(jobs),
-                        f"{index}/{len(jobs)} — {out_path.name} — {percent}%",
+            with staged_output(out_path, job["previous"]) as staged:
+                command = [mkvmerge, "-o", str(staged)]
+                for input_spec in inputs:
+                    command.extend(
+                        self._build_input_args(
+                            Path(input_spec["path"]),
+                            input_spec["tracks"],
+                        )
                     )
 
-            return_code = process.wait()
-            if return_code not in (0, 1):
-                details = "\n".join(output_lines[-25:])
-                raise RuntimeError(
-                    f"mkvmerge exited with code {return_code} for file "
-                    f"{out_path.name}.\n\n{details}"
-                )
+                js_log(f"\n--- {index}/{len(jobs)}: {out_path} ---")
+                with subprocess.Popen(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                ) as process:
+                    output_lines = []
+                    assert process.stdout is not None
+                    for line in process.stdout:
+                        line = line.rstrip()
+                        output_lines.append(line)
+                        js_log(line)
+
+                        match = re.search(r"Progress:\s*(\d+)%", line, flags=re.IGNORECASE)
+                        if match:
+                            percent = int(match.group(1))
+                            js_progress(
+                                index - 1,
+                                len(jobs),
+                                f"{index}/{len(jobs)} — {out_path.name} — {percent}%",
+                            )
+
+                    return_code = process.wait()
+                if return_code not in (0, 1):
+                    details = "\n".join(output_lines[-25:])
+                    raise RuntimeError(
+                        f"mkvmerge exited with code {return_code} for file "
+                        f"{out_path.name}.\n\n{details}"
+                    )
 
             if return_code == 1:
                 warnings.append(str(out_path))
@@ -1104,7 +1163,7 @@ HTML = r"""
                     <option value="b">Folder B</option>
                 </select>
             </label>
-            <label>
+            <label title="Replace existing outputs only after muxing succeeds. Inputs and duplicate names get a new numbered output.">
                 <input id="overwrite" type="checkbox">
                 Overwrite existing outputs
             </label>
